@@ -1,5 +1,6 @@
 import streamlit as st
 import asyncio
+import threading
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -14,7 +15,7 @@ from langchain_aws import ChatBedrockConverse
 region = os.environ.get('AWS_REGION', 'us-west-2') or None
 helicone_bedrock_endpoint = f"https://bedrock.helicone.ai/v1/{region}"
 
-bedrock_config = Config(
+bedrock_config = Config( 
     retries={
         'max_attempts': 5,
         'mode': 'adaptive'
@@ -41,6 +42,23 @@ client = ChatBedrockConverse(
 
 st.set_page_config(page_title="Chrome DevTools MCP Client", page_icon="🌐")
 st.title("🌐 Chrome DevTools MCP Client")
+
+# Initialize background event loop for persistent async context
+@st.cache_resource
+def get_background_loop():
+    loop = asyncio.new_event_loop()
+    def start_background_loop(loop):
+        asyncio.set_event_loop(loop)
+        loop.run_forever()
+    thread = threading.Thread(target=start_background_loop, args=(loop,), daemon=True)
+    thread.start()
+    return loop
+
+bg_loop = get_background_loop()
+
+def run_async(coro):
+    """Run an async coroutine thread-safely in the background loop."""
+    return asyncio.run_coroutine_threadsafe(coro, bg_loop).result()
 
 # Initialize session state
 if 'mcp_session' not in st.session_state:
@@ -95,10 +113,20 @@ async def connect_to_chrome_mcp(chrome_port=9222):
 async def call_tool(session, tool_name, arguments):
     """Call an MCP tool"""
     try:
-        result = await session.call_tool(tool_name, arguments=arguments)
+        cleaned_args = {k: v for k, v in arguments.items() if v is not None}
+        result = await session.call_tool(tool_name, arguments=cleaned_args)
         return result
     except Exception as e:
-        return {"error": str(e)}
+        class ErrorContent:
+            type = 'text'
+            text = str(e)
+            def model_dump(self):
+                return {'type': self.type, 'text': self.text}
+                
+        class ErrorResult:
+            isError = True
+            content = [ErrorContent()]
+        return ErrorResult()
 
 # Sidebar configuration
 with st.sidebar:
@@ -113,7 +141,7 @@ with st.sidebar:
     if st.button("🔌 Connect to Chrome MCP", type="primary"):
         with st.spinner("Connecting to chrome-devtools-mcp..."):
             try:
-                result = asyncio.run(connect_to_chrome_mcp(chrome_port))
+                result = run_async(connect_to_chrome_mcp(chrome_port))
                 if result:
                     st.session_state.mcp_session = result['session']
                     st.session_state.tools = result['tools']
@@ -194,44 +222,44 @@ else:
         with col2:
             if st.button("🔗 Navigate", type="primary"):
                 with st.spinner(f"Navigating to {url}..."):
-                    result = asyncio.run(
-                        call_tool(st.session_state.mcp_session, "navigate", {"url": url})
+                    result = run_async(
+                        call_tool(st.session_state.mcp_session, "navigate_page", {"url": url})
                     )
-                    st.json(result)
+                    st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
         
         col1, col2, col3 = st.columns(3)
         with col1:
             if st.button("⬅️ Back"):
-                result = asyncio.run(
-                    call_tool(st.session_state.mcp_session, "goBack", {})
+                result = run_async(
+                    call_tool(st.session_state.mcp_session, "navigate_page", {"type": "back"})
                 )
-                st.json(result)
+                st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
         with col2:
             if st.button("➡️ Forward"):
-                result = asyncio.run(
-                    call_tool(st.session_state.mcp_session, "goForward", {})
+                result = run_async(
+                    call_tool(st.session_state.mcp_session, "navigate_page", {"type": "forward"})
                 )
-                st.json(result)
+                st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
         with col3:
             if st.button("🔄 Reload"):
-                result = asyncio.run(
-                    call_tool(st.session_state.mcp_session, "reload", {})
+                result = run_async(
+                    call_tool(st.session_state.mcp_session, "navigate_page", {"type": "reload"})
                 )
-                st.json(result)
+                st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
     
     with tab2:
         st.subheader("Take Screenshot")
         
         if st.button("📸 Capture Screenshot"):
             with st.spinner("Taking screenshot..."):
-                result = asyncio.run(
-                    call_tool(st.session_state.mcp_session, "screenshot", {})
+                result = run_async(
+                    call_tool(st.session_state.mcp_session, "take_screenshot", {"format": "png"})
                 )
-                if result and not result.get("error"):
+                if result and not getattr(result, "isError", False):
                     st.success("Screenshot taken!")
-                    st.json(result)
+                    st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
                 else:
-                    st.error(result)
+                    st.error(getattr(result, "content", "Unknown error"))
     
     with tab3:
         st.subheader("Direct Tool Call")
@@ -258,11 +286,14 @@ else:
                 try:
                     arguments = json.loads(arguments_json)
                     with st.spinner(f"Calling {selected_tool}..."):
-                        result = asyncio.run(
+                        result = run_async(
                             call_tool(st.session_state.mcp_session, selected_tool, arguments)
                         )
                         st.success("Tool executed!")
-                        st.json(result)
+                        if hasattr(result, "isError") and result.isError:
+                            st.error(getattr(result, "content", "Unknown error"))
+                        else:
+                            st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
                 except json.JSONDecodeError:
                     st.error("Invalid JSON in arguments")
                 except Exception as e:
@@ -294,7 +325,7 @@ else:
                     for block in response.content:
                         if block.type == "tool_use":
                             # AI decided to call a tool
-                            result = asyncio.run(
+                            result = run_async(
                                 call_tool(
                                     st.session_state.mcp_session,
                                     block.name,
@@ -302,4 +333,8 @@ else:
                                 )
                             )
                             st.write(f"🤖 Called: {block.name}")
-                            st.json(result)
+                            
+                            if hasattr(result, "isError") and result.isError:
+                                st.error(getattr(result, "content", "Unknown error"))
+                            else:
+                                st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
