@@ -7,6 +7,7 @@ from mcp.client.stdio import stdio_client
 
 from langchain_core.messages import HumanMessage
 import json
+import ast
 import os
 import boto3
 from botocore.config import Config
@@ -211,7 +212,7 @@ if not st.session_state.connected:
     """)
 else:
     # Create tabs for different functionalities
-    tab1, tab2, tab3, tab4 = st.tabs(["🌐 Browser Control", "📸 Screenshots", "🔧 Direct Tool Call", "🤖 AI Assistant"])
+    tab1, tab2, tab_inspect, tab3, tab4 = st.tabs(["🌐 Browser Control", "📸 Screenshots", "🔍 DOM Inspector", "🔧 Direct Tool Call", "🤖 AI Assistant"])
     
     with tab1:
         st.subheader("Browser Navigation & Control")
@@ -260,6 +261,85 @@ else:
                     st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
                 else:
                     st.error(getattr(result, "content", "Unknown error"))
+
+    with tab_inspect:
+        st.subheader("DOM Inspector")
+        st.markdown("Extract and view interactive elements from the current page.")
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            if st.button("🔍 Get Interactive Elements", use_container_width=True):
+                with st.spinner("Scanning page..."):
+                    js_query = "() => { return Array.from(document.querySelectorAll('button, a, input, select, textarea')).filter(el => el.getBoundingClientRect().width > 0).map((el, i) => ({ index: i, tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || el.placeholder || el.ariaLabel || '').trim().substring(0, 50), id: el.id, className: el.className })).filter(el => el.text !== ''); }"
+
+                    result = run_async(
+                        call_tool(st.session_state.mcp_session, "evaluate_script", {"function": js_query})
+                    )
+
+                    if getattr(result, "isError", False):
+                        st.error(getattr(result, "content", "Failed to extract elements"))
+                    else:
+                        content_list = result.content if hasattr(result, "content") else []
+                        parsed = False
+                        for entry in content_list:
+                            if getattr(entry, "type", None) == "text":
+                                try:
+                                    raw_text = (entry.text or "").strip()
+                                    if "Script ran on page and returned:" in raw_text:
+                                        raw_text = raw_text.split("Script ran on page and returned:", 1)[1].strip()
+
+                                    while raw_text.startswith('"') and raw_text.endswith('"') and len(raw_text) > 1:
+                                        raw_text = raw_text[1:-1].replace('\\"', '"').replace('\\n', '\n').strip()
+
+                                    start_idx = raw_text.find("[")
+                                    end_idx = raw_text.rfind("]")
+                                    if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
+                                        continue
+
+                                    json_str = raw_text[start_idx:end_idx + 1]
+                                    try:
+                                        elements = json.loads(json_str)
+                                    except json.JSONDecodeError:
+                                        elements = ast.literal_eval(json_str)
+
+                                    if elements:
+                                        st.success("Extracted interactive elements")
+                                        st.dataframe(elements, use_container_width=True)
+                                    else:
+                                        st.info("No interactive elements found.")
+                                    parsed = True
+                                    break
+                                except Exception:
+                                    continue
+
+                        if not parsed:
+                            st.error("Could not parse interactive elements from tool output.")
+
+        with col2:
+            if st.button("📄 Get Full HTML", use_container_width=True):
+                with st.spinner("Extracting HTML..."):
+                    js_query = "() => document.documentElement.outerHTML"
+
+                    result = run_async(
+                        call_tool(st.session_state.mcp_session, "evaluate_script", {"function": js_query})
+                    )
+
+                    if getattr(result, "isError", False):
+                        st.error(getattr(result, "content", "Failed to get HTML"))
+                    else:
+                        st.success("HTML extracted")
+                        content_list = result.content if hasattr(result, "content") else []
+                        rendered = False
+                        for entry in content_list:
+                            if getattr(entry, "type", None) == "text":
+                                with st.expander("View Raw HTML", expanded=True):
+                                    st.text_area("HTML Output", entry.text or "", height=400)
+                                rendered = True
+                                break
+
+                        if not rendered:
+                            st.error("No HTML output was returned by the tool.")
     
     with tab3:
         st.subheader("Direct Tool Call")
