@@ -8,14 +8,49 @@ from mcp.client.stdio import stdio_client
 from langchain_core.messages import HumanMessage
 import json
 import os
+import re
+import base64
+from urllib.parse import unquote
 import boto3
+from dotenv import load_dotenv
 from botocore.config import Config
+from botocore import UNSIGNED
 from langchain_aws import ChatBedrockConverse
 
-region = os.environ.get('AWS_REGION', 'us-west-2') or None
-helicone_bedrock_endpoint = f"https://bedrock.helicone.ai/v1/{region}"
+# Load environment variables (including AWS Bedrock API keys) from .env
+load_dotenv()
+
+bedrock_api_token = os.environ.get('AWS_BEARER_TOKEN_BEDROCK')
+
+
+def infer_region_from_bedrock_token(token: str):
+    if not token or not token.startswith('bedrock-api-key-'):
+        return None
+
+    encoded = token.replace('bedrock-api-key-', '', 1)
+    try:
+        decoded = base64.b64decode(encoded).decode('utf-8', errors='ignore')
+    except Exception:
+        return None
+
+    decoded_unquoted = unquote(decoded)
+
+    # Try to find region inside X-Amz-Credential=.../<date>/<region>/bedrock/aws4_request
+    match = re.search(r"/\d{8}/([a-z0-9-]+)/bedrock/", decoded_unquoted)
+    if match:
+        return match.group(1)
+
+    return None
+
+
+region = (
+    os.environ.get('AWS_REGION')
+    or infer_region_from_bedrock_token(bedrock_api_token)
+    or 'ap-northeast-1'
+)
 
 bedrock_config = Config( 
+    signature_version=UNSIGNED,
     retries={
         'max_attempts': 5,
         'mode': 'adaptive'
@@ -23,22 +58,69 @@ bedrock_config = Config(
     read_timeout=3600,
 )
 
+
+def _inject_auth_headers(request, **kwargs):
+    # before-send fires after all signing — headers set here are final
+    if bedrock_api_token and request is not None:
+        request.headers['x-api-key'] = bedrock_api_token
+        request.headers['Authorization'] = f"Bearer {bedrock_api_token}"
+    return None  # None = proceed with the (modified) request
+
 bedrock_runtime_client = boto3.client(
     service_name="bedrock-runtime",
     region_name=region,
-    endpoint_url=helicone_bedrock_endpoint,
     config=bedrock_config
 )
 
+# Attach auth headers for Bedrock API-key mode.
+if bedrock_api_token:
+    bedrock_runtime_client.meta.events.register('before-send.bedrock-runtime.*', _inject_auth_headers)
+
 client = ChatBedrockConverse(
-    bedrock_client=bedrock_runtime_client,
+    client=bedrock_runtime_client,
     provider='anthropic',
-    model_id='anthropic.claude-3-5-sonnet-20241022-v2:0',
+    model_id='apac.anthropic.claude-3-5-sonnet-20241022-v2:0',
     region_name=region,
     temperature=0,
     max_tokens=4096,
-    config=bedrock_config
 )
+
+
+def run_bedrock_invoke_smoke_test():
+    payload = {
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 64,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Reply with exactly: BEDROCK_AUTH_OK"
+                    }
+                ]
+            }
+        ]
+    }
+
+    response = bedrock_runtime_client.invoke_model(
+        modelId='apac.anthropic.claude-3-5-sonnet-20241022-v2:0',
+        body=json.dumps(payload)
+    )
+
+    body_bytes = response['body'].read()
+    body = json.loads(body_bytes)
+
+    content_blocks = body.get('content', [])
+    text_output = ""
+    for block in content_blocks:
+        if isinstance(block, dict) and block.get('type') == 'text':
+            text_output += block.get('text', '')
+
+    return {
+        "output_text": text_output.strip(),
+        "raw": body
+    }
 
 st.set_page_config(page_title="Chrome DevTools MCP Client", page_icon="🌐")
 st.title("🌐 Chrome DevTools MCP Client")
@@ -131,6 +213,26 @@ async def call_tool(session, tool_name, arguments):
 # Sidebar configuration
 with st.sidebar:
     st.header("⚙️ Configuration")
+    st.caption(f"Model: apac.anthropic.claude-3-5-sonnet-20241022-v2:0 | Region: {region}")
+    st.caption("Auth Mode: Direct Bedrock API")
+    inferred_region = infer_region_from_bedrock_token(bedrock_api_token)
+    if inferred_region and os.environ.get('AWS_REGION') and inferred_region != os.environ.get('AWS_REGION'):
+        st.warning(
+            f"⚠️ AWS_REGION ({os.environ.get('AWS_REGION')}) does not match token region ({inferred_region})."
+        )
+    if bedrock_api_token:
+        st.success("✅ AWS_BEARER_TOKEN_BEDROCK detected")
+    else:
+        st.warning("⚠️ No AWS_BEARER_TOKEN_BEDROCK found in .env")
+
+    if st.button("🧪 Test Bedrock Auth (InvokeModel)"):
+        with st.spinner("Testing Bedrock invoke_model auth..."):
+            try:
+                test_result = run_bedrock_invoke_smoke_test()
+                st.success("✅ Bedrock invoke_model call succeeded")
+                st.write(f"Model replied: {test_result['output_text']}")
+            except Exception as e:
+                st.error(f"❌ Bedrock invoke_model failed: {e}")
     
     chrome_port = st.number_input(
         "Chrome Debug Port",
@@ -302,39 +404,146 @@ else:
         with tab4:
             st.subheader("AI-Powered Browser Control")
             
-            user_prompt = st.chat_input("Tell the AI what to do with the browser...")
+            if 'chat_history' not in st.session_state:
+                st.session_state.chat_history = []
             
+            # Display chat history
+            for msg in st.session_state.chat_history:
+                if msg.type == "human":
+                    with st.chat_message("user"):
+                        st.write(msg.content)
+                elif msg.type == "ai":
+                    with st.chat_message("assistant"):
+                        if isinstance(msg.content, str):
+                            st.write(msg.content)
+                        elif isinstance(msg.content, list):
+                            for block in msg.content:
+                                if isinstance(block, dict) and block.get("type") == "text":
+                                    st.write(block["text"])
+                                elif isinstance(block, dict) and block.get("type") == "tool_use":
+                                    st.write(f"🛠️ Tool Use: `{block['name']}`")
+                                    with st.expander("Tool Input"):
+                                        st.json(block["input"])
+                elif msg.type == "tool":
+                    with st.chat_message("tool", avatar="🛠️"):
+                        st.write(f"Result for `{msg.name}`:")
+                        if str(msg.content).startswith("{") or str(msg.content).startswith("["):
+                            try:
+                                st.json(json.loads(str(msg.content)))
+                            except:
+                                st.write(msg.content)
+                        else:
+                            st.write(msg.content)
+            
+            user_prompt = st.chat_input("Tell the AI what to do with the browser...")
+
             if user_prompt:
-                # Convert MCP tools to Claude format
+                from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, SystemMessage
+
+                user_msg = HumanMessage(content=user_prompt)
+                st.session_state.chat_history.append(user_msg)
+                
+                with st.chat_message("user"):
+                    st.write(user_prompt)
+                
+                # Convert MCP tools to standard Langchain function calling format
                 claude_tools = []
                 for tool in st.session_state.tools:
                     claude_tools.append({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.inputSchema
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.inputSchema
+                        }
                     })
                 
-                # Call Claude with tools
-                response = client.invoke(
-                    [HumanMessage(content=user_prompt)],
-                    tools=claude_tools
-                )
-                
-                # Handle tool calls
-                if response.stop_reason == "tool_use":
-                    for block in response.content:
-                        if block.type == "tool_use":
-                            # AI decided to call a tool
-                            result = run_async(
-                                call_tool(
-                                    st.session_state.mcp_session,
-                                    block.name,
-                                    block.input
+                with st.spinner("Thinking..."):
+                    llm_with_tools = client.bind_tools(claude_tools)
+
+                    system_msg = SystemMessage(content=(
+                        "You are a browser automation agent with full control of a live Chrome browser "
+                        "via Chrome DevTools MCP tools. "
+                        "When the user asks about anything on a webpage — pricing, elements, content, forms — "
+                        "you MUST use your tools to navigate there and interact with it directly. "
+                        "Never answer from memory. Always navigate, inspect, click, fill, and screenshot as needed. "
+                        "For multi-step tasks: navigate first, take a screenshot to see the page, "
+                        "then interact with elements step by step. "
+                        "Use get_page_content or execute_javascript to read page data when needed."
+                    ))
+
+                    # Agentic loop
+                    max_iterations = 10
+                    iterations = 0
+
+                    while iterations < max_iterations:
+                        iterations += 1
+                        try:
+                            response = llm_with_tools.invoke([system_msg] + st.session_state.chat_history)
+                        except Exception as e:
+                            error_text = str(e)
+                            if "AccessDeniedException" in error_text and "API Key" in error_text:
+                                st.error(
+                                    "Bedrock authentication failed. "
+                                    "Refresh AWS_BEARER_TOKEN_BEDROCK in .env, ensure region matches token region, "
+                                    "and restart Streamlit."
                                 )
-                            )
-                            st.write(f"🤖 Called: {block.name}")
-                            
-                            if hasattr(result, "isError") and result.isError:
-                                st.error(getattr(result, "content", "Unknown error"))
                             else:
-                                st.json([c.model_dump() for c in result.content] if hasattr(result, 'content') else str(result))
+                                st.error(f"LLM invocation error: {error_text}")
+                            break
+
+                        st.session_state.chat_history.append(response)
+                        
+                        with st.chat_message("assistant"):
+                            if isinstance(response.content, str) and response.content:
+                                st.write(response.content)
+                            elif isinstance(response.content, list):
+                                for block in response.content:
+                                    if isinstance(block, dict) and block.get("type") == "text":
+                                        st.write(block["text"])
+                                    elif isinstance(block, dict) and block.get("type") == "tool_use":
+                                        st.write(f"🛠️ Tool Use: `{block.get('name')}`")
+                        
+                        if not response.tool_calls:
+                            break
+                            
+                        # Handle tool calls
+                        for tool_call in response.tool_calls:
+                            tool_name = tool_call["name"]
+                            tool_args = tool_call["args"]
+                            tool_id = tool_call["id"]
+                            
+                            with st.status(f"🛠️ Executing `{tool_name}`...", expanded=True) as status:
+                                st.write("Arguments:")
+                                st.json(tool_args)
+                                
+                                result = run_async(
+                                    call_tool(
+                                        st.session_state.mcp_session,
+                                        tool_name,
+                                        tool_args
+                                    )
+                                )
+                                
+                                if hasattr(result, "isError") and result.isError:
+                                    content_str = str(getattr(result, "content", "Unknown error"))
+                                    status.update(label=f"❌ Error in `{tool_name}`", state="error")
+                                else:
+                                    try:
+                                        content_list = [c.model_dump() for c in result.content] if hasattr(result, 'content') else []
+                                        content_str = json.dumps(content_list)
+                                    except Exception as e:
+                                        content_str = str(getattr(result, "content", result))
+                                    status.update(label=f"✅ Finished `{tool_name}`", state="complete")
+                                
+                                st.write("Result:")
+                                st.write(content_str)
+                                
+                                tool_msg = ToolMessage(
+                                    content=content_str,
+                                    name=tool_name,
+                                    tool_call_id=tool_id
+                                )
+                                st.session_state.chat_history.append(tool_msg)
+                        
+                        # Loop continues to next iteration so model can observe tool results

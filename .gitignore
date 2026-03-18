@@ -1,5 +1,6 @@
 # Ignore Python virtual environment directories
 venv/
+myenv/
 env/
 ENV/
 virtualenv3/
@@ -10,4 +11,5 @@ __pycache__/
 .Python
 build/
 dist/
-*.egg-info/
+*.egg-info/.env
+.env
